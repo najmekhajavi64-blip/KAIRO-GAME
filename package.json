@@ -1,9 +1,9 @@
 
 {
   "name": "kairo-game",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "KAIRO GAME - Online Multiplayer Mini Games",
+  "description": "KAIRO GAME - Multiplayer Mini Games",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
