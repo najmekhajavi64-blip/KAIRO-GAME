@@ -24,6 +24,9 @@ const GAME_IDS = [
   "order", "rps", "emoji", "maze", "team"
 ];
 
+const GAME_DURATION = 30;
+const MAX_PLAYERS = 12;
+
 app.use(express.static(path.join(__dirname, "public")));
 
 app.get("/", (req, res) => {
@@ -35,17 +38,12 @@ app.get("/api/status", (req, res) => {
     online: true,
     name: "KAIRO GAME",
     players: io.engine.clientsCount,
-    rooms: rooms.size,
-    games: GAME_IDS.length
+    rooms: rooms.size
   });
 });
 
-app.get("/health", (req, res) => {
-  res.status(200).send("OK");
-});
-
 function clean(value, max = 24) {
-  return String(value || "")
+  return String(value ?? "")
     .replace(/[<>]/g, "")
     .trim()
     .slice(0, max);
@@ -53,12 +51,27 @@ function clean(value, max = 24) {
 
 function makeCode() {
   let code;
-
   do {
     code = crypto.randomBytes(3).toString("hex").toUpperCase();
   } while (rooms.has(code));
-
   return code;
+}
+
+function createRoom(socket, data = {}) {
+  const room = {
+    code: makeCode(),
+    name: clean(data.roomName, 24) || "اتاق جدید",
+    private: !!data.private,
+    host: socket.id,
+    game: null,
+    playing: false,
+    gameTimer: null,
+    gameStartedAt: null,
+    players: new Map()
+  };
+
+  rooms.set(room.code, room);
+  return room;
 }
 
 function roomInfo(room) {
@@ -81,8 +94,6 @@ function roomInfo(room) {
 }
 
 function updateRoom(room) {
-  if (!room || !rooms.has(room.code)) return;
-
   io.to(room.code).emit("room:update", roomInfo(room));
 }
 
@@ -95,9 +106,17 @@ function listRooms(socket) {
   );
 }
 
-function finishRoom(room) {
+function stopRoomTimer(room) {
+  if (room.gameTimer) {
+    clearTimeout(room.gameTimer);
+    room.gameTimer = null;
+  }
+}
+
+function finishRoom(room, reason = "completed") {
   if (!room || !room.playing) return;
 
+  stopRoomTimer(room);
   room.playing = false;
 
   const ranking = [...room.players.values()]
@@ -108,9 +127,18 @@ function finishRoom(room) {
       score: player.score
     }));
 
-  io.to(room.code).emit("game:finished", { ranking });
+  io.to(room.code).emit("game:finished", {
+    ranking,
+    reason
+  });
 
   updateRoom(room);
+}
+
+function deleteRoom(room) {
+  if (!room) return;
+  stopRoomTimer(room);
+  rooms.delete(room.code);
 }
 
 function leaveRoom(socket) {
@@ -127,7 +155,7 @@ function leaveRoom(socket) {
   room.players.delete(socket.id);
 
   if (room.players.size === 0) {
-    rooms.delete(code);
+    deleteRoom(room);
     return;
   }
 
@@ -140,7 +168,7 @@ function leaveRoom(socket) {
       .every(player => player.finished);
 
     if (allFinished) {
-      finishRoom(room);
+      finishRoom(room, "completed");
       return;
     }
   }
@@ -149,57 +177,39 @@ function leaveRoom(socket) {
 }
 
 function joinRoom(socket, room, name) {
-  if (!room || !rooms.has(room.code)) {
-    socket.emit("notice", "این اتاق وجود ندارد.");
-    return;
-  }
-
   if (room.playing) {
     socket.emit("notice", "این اتاق در حال بازی است.");
     return;
   }
 
-  if (room.players.size >= 12) {
+  if (room.players.size >= MAX_PLAYERS) {
     socket.emit("notice", "ظرفیت اتاق تکمیل است.");
+    return;
+  }
+
+  if (socket.data.room === room.code) {
+    socket.emit("room:joined", roomInfo(room));
     return;
   }
 
   leaveRoom(socket);
 
-  if (room.players.size === 0 && !rooms.has(room.code)) {
-    socket.emit("notice", "اتاق دیگر در دسترس نیست.");
-    return;
-  }
+  const playerName = clean(name, 18) || "Player";
 
   room.players.set(socket.id, {
     id: socket.id,
-    name: clean(name, 18) || "Player",
+    name: playerName,
     score: 0,
     ready: false,
-    finished: false
+    finished: false,
+    lastScoreAt: 0
   });
 
   socket.data.room = room.code;
   socket.join(room.code);
 
   socket.emit("room:joined", roomInfo(room));
-
   updateRoom(room);
-}
-
-function createRoom(socket, data, isPrivate) {
-  const room = {
-    code: makeCode(),
-    name: clean(data?.roomName, 24) || "اتاق جدید",
-    private: !!isPrivate,
-    host: socket.id,
-    game: null,
-    playing: false,
-    players: new Map()
-  };
-
-  rooms.set(room.code, room);
-  joinRoom(socket, room, data?.name);
 }
 
 io.on("connection", socket => {
@@ -210,7 +220,10 @@ io.on("connection", socket => {
   });
 
   socket.on("room:create", data => {
-    createRoom(socket, data, data?.private);
+    if (socket.data.room) leaveRoom(socket);
+
+    const room = createRoom(socket, data);
+    joinRoom(socket, room, data?.name);
     listRooms(socket);
   });
 
@@ -230,21 +243,14 @@ io.on("connection", socket => {
     let room = [...rooms.values()].find(item =>
       !item.private &&
       !item.playing &&
-      item.players.size < 12
+      item.players.size < MAX_PLAYERS
     );
 
     if (!room) {
-      room = {
-        code: makeCode(),
-        name: "اتاق عمومی",
-        private: false,
-        host: socket.id,
-        game: null,
-        playing: false,
-        players: new Map()
-      };
-
-      rooms.set(room.code, room);
+      room = createRoom(socket, {
+        roomName: "اتاق عمومی",
+        private: false
+      });
     }
 
     joinRoom(socket, room, data?.name);
@@ -269,12 +275,7 @@ io.on("connection", socket => {
   socket.on("game:start", gameId => {
     const room = rooms.get(socket.data.room);
 
-    if (!room) {
-      socket.emit("notice", "ابتدا وارد یک اتاق شو.");
-      return;
-    }
-
-    if (room.host !== socket.id) {
+    if (!room || room.host !== socket.id) {
       socket.emit("notice", "فقط میزبان می‌تواند بازی را شروع کند.");
       return;
     }
@@ -290,27 +291,32 @@ io.on("connection", socket => {
     }
 
     if (room.players.size < 1) {
-      socket.emit("notice", "ابتدا بازیکنان باید وارد اتاق شوند.");
+      socket.emit("notice", "ابتدا وارد اتاق شو.");
       return;
     }
 
     room.game = gameId;
     room.playing = true;
+    room.gameStartedAt = Date.now();
 
     for (const player of room.players.values()) {
       player.score = 0;
       player.finished = false;
       player.ready = false;
+      player.lastScoreAt = 0;
     }
 
     io.to(room.code).emit("game:started", {
       game: gameId,
       room: roomInfo(room),
-      duration: 30
+      duration: GAME_DURATION,
+      startedAt: room.gameStartedAt
     });
 
-    // عمداً بعد از شروع بازی updateRoom اجرا نمی‌شود؛
-    // چون صفحه اتاق نباید جای صفحه بازی را بگیرد.
+    // پایان بازی توسط سرور؛ حتی اگر یک بازیکن ارتباطش قطع شود.
+    room.gameTimer = setTimeout(() => {
+      finishRoom(room, "time");
+    }, GAME_DURATION * 1000);
   });
 
   socket.on("game:score", amount => {
@@ -320,12 +326,18 @@ io.on("connection", socket => {
     const player = room.players.get(socket.id);
     if (!player || player.finished) return;
 
+    const now = Date.now();
+
+    // محدودیت ارسال امتیاز برای کاهش تقلب و اسپم.
+    if (now - player.lastScoreAt < 180) return;
+
     const points = Math.floor(Number(amount));
 
     if (!Number.isFinite(points) || points < 1 || points > 10) {
       return;
     }
 
+    player.lastScoreAt = now;
     player.score = Math.min(9999, player.score + points);
 
     io.to(room.code).emit("score:update", {
@@ -349,7 +361,7 @@ io.on("connection", socket => {
     player.finished = true;
 
     io.to(room.code).emit("game:player-finished", {
-      id: socket.id,
+      id: player.id,
       name: player.name
     });
 
@@ -357,7 +369,7 @@ io.on("connection", socket => {
       .every(item => item.finished);
 
     if (allFinished) {
-      finishRoom(room);
+      finishRoom(room, "completed");
     }
   });
 
