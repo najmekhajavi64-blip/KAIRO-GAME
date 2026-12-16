@@ -1,0 +1,23 @@
+{
+  "name": "kairo-ai",
+  "version": "1.0.0",
+  "description": "KAIRO Personal AI Assistant",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win portable",
+    "portable": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^35.7.5",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.kairo.desktop",
+    "productName": "KAIRO",
+    "win": {
+      "target": "portable",
+      "artifactName": "KAIRO.exe"
+    }
+  }
+}
