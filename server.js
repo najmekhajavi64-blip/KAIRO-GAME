@@ -3,14 +3,13 @@
 
 const express = require("express");
 const http = require("http");
-const { Server } = require("socket.io");
-const crypto = require("crypto");
 const path = require("path");
+const crypto = require("crypto");
+const { Server } = require("socket.io");
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: "*" },
   pingInterval: 25000,
   pingTimeout: 20000
 });
@@ -18,7 +17,12 @@ const io = new Server(server, {
 const PORT = process.env.PORT || 10000;
 const rooms = new Map();
 
-app.use(express.json());
+const GAME_IDS = [
+  "stars", "click", "memory", "colors", "puzzle",
+  "words", "math", "odd", "reaction", "count",
+  "order", "rps", "emoji", "maze", "team"
+];
+
 app.use(express.static(path.join(__dirname, "public")));
 
 app.get("/", (req, res) => {
@@ -30,15 +34,16 @@ app.get("/api/status", (req, res) => {
     online: true,
     name: "KAIRO GAME",
     players: io.engine.clientsCount,
-    rooms: [...rooms.values()].filter(r => !r.private).length
+    rooms: rooms.size
   });
 });
 
-const GAME_IDS = [
-  "stars", "click", "memory", "colors", "puzzle",
-  "words", "math", "odd", "reaction", "count",
-  "order", "rps", "emoji", "maze", "team"
-];
+function clean(value, max = 24) {
+  return String(value || "")
+    .replace(/[<>]/g, "")
+    .trim()
+    .slice(0, max);
+}
 
 function makeCode() {
   let code;
@@ -48,14 +53,7 @@ function makeCode() {
   return code;
 }
 
-function safeName(value) {
-  return String(value || "Player")
-    .replace(/[<>]/g, "")
-    .trim()
-    .slice(0, 18) || "Player";
-}
-
-function roomInfo(room) {
+function publicRoom(room) {
   return {
     code: room.code,
     name: room.name,
@@ -68,13 +66,20 @@ function roomInfo(room) {
       name: p.name,
       score: p.score,
       ready: p.ready,
+      finished: p.finished,
       host: p.id === room.host
     }))
   };
 }
 
-function emitRoom(room) {
-  io.to(room.code).emit("room:update", roomInfo(room));
+function updateRoom(room) {
+  io.to(room.code).emit("room:update", publicRoom(room));
+}
+
+function listRooms(socket) {
+  socket.emit("rooms:list", [...rooms.values()]
+    .filter(r => !r.private && !r.playing)
+    .map(publicRoom));
 }
 
 function leaveRoom(socket) {
@@ -98,54 +103,70 @@ function leaveRoom(socket) {
     room.host = room.players.keys().next().value;
   }
 
-  emitRoom(room);
+  if (room.playing) {
+    const unfinished = [...room.players.values()].some(p => !p.finished);
+    if (!unfinished) finishRoom(room);
+  }
+
+  updateRoom(room);
 }
 
 function joinRoom(socket, room, name) {
   if (room.playing) {
     socket.emit("notice", "این اتاق در حال بازی است.");
-    return false;
+    return;
   }
 
   if (room.players.size >= 12) {
     socket.emit("notice", "ظرفیت اتاق تکمیل است.");
-    return false;
+    return;
   }
 
   leaveRoom(socket);
 
-  room.players.set(socket.id, {
+  const player = {
     id: socket.id,
-    name: safeName(name),
+    name: clean(name, 18) || "Player",
     score: 0,
-    ready: false
-  });
+    ready: false,
+    finished: false
+  };
 
+  room.players.set(socket.id, player);
   socket.data.room = room.code;
   socket.join(room.code);
 
-  emitRoom(room);
-  socket.emit("room:joined", roomInfo(room));
-  return true;
+  socket.emit("room:joined", publicRoom(room));
+  updateRoom(room);
+}
+
+function finishRoom(room) {
+  if (!room.playing) return;
+
+  room.playing = false;
+
+  const ranking = [...room.players.values()]
+    .sort((a, b) => b.score - a.score)
+    .map(p => ({
+      id: p.id,
+      name: p.name,
+      score: p.score
+    }));
+
+  io.to(room.code).emit("game:finished", { ranking });
+  updateRoom(room);
 }
 
 io.on("connection", socket => {
+  socket.data.room = null;
   socket.emit("connected", { id: socket.id });
 
-  socket.on("rooms:list", () => {
-    socket.emit("rooms:list", [...rooms.values()]
-      .filter(r => !r.private && !r.playing)
-      .map(roomInfo));
-  });
+  socket.on("rooms:list", () => listRooms(socket));
 
   socket.on("room:create", data => {
-    const name = safeName(data?.name);
-    const roomName = String(data?.roomName || "اتاق جدید")
-      .replace(/[<>]/g, "").trim().slice(0, 24);
-
     const room = {
       code: makeCode(),
-      name: roomName || "اتاق جدید",
+      name: clean(data?.roomName, 24) || "اتاق جدید",
       private: !!data?.private,
       host: socket.id,
       game: null,
@@ -154,11 +175,12 @@ io.on("connection", socket => {
     };
 
     rooms.set(room.code, room);
-    joinRoom(socket, room, name);
+    joinRoom(socket, room, data?.name);
+    listRooms(socket);
   });
 
   socket.on("room:join", data => {
-    const code = String(data?.code || "").trim().toUpperCase();
+    const code = clean(data?.code, 6).toUpperCase();
     const room = rooms.get(code);
 
     if (!room) {
@@ -170,48 +192,61 @@ io.on("connection", socket => {
   });
 
   socket.on("room:quick", data => {
-    const room = [...rooms.values()].find(r =>
+    let room = [...rooms.values()].find(r =>
       !r.private && !r.playing && r.players.size < 12
     );
 
-    if (room) {
-      joinRoom(socket, room, data?.name);
-      return;
+    if (!room) {
+      room = {
+        code: makeCode(),
+        name: "اتاق عمومی",
+        private: false,
+        host: socket.id,
+        game: null,
+        playing: false,
+        players: new Map()
+      };
+      rooms.set(room.code, room);
     }
 
-    const newRoom = {
-      code: makeCode(),
-      name: "اتاق عمومی",
-      private: false,
-      host: socket.id,
-      game: null,
-      playing: false,
-      players: new Map()
-    };
-
-    rooms.set(newRoom.code, newRoom);
-    joinRoom(socket, newRoom, data?.name);
+    joinRoom(socket, room, data?.name);
   });
 
-  socket.on("room:leave", () => leaveRoom(socket));
+  socket.on("room:leave", () => {
+    leaveRoom(socket);
+    listRooms(socket);
+  });
 
-  socket.on("player:ready", ready => {
+  socket.on("player:ready", value => {
     const room = rooms.get(socket.data.room);
-    if (!room) return;
+    if (!room || room.playing) return;
 
     const player = room.players.get(socket.id);
     if (!player) return;
 
-    player.ready = !!ready;
-    emitRoom(room);
+    player.ready = !!value;
+    updateRoom(room);
   });
 
   socket.on("game:start", gameId => {
     const room = rooms.get(socket.data.room);
-    if (!room || room.host !== socket.id) return;
-    if (!GAME_IDS.includes(gameId)) return;
-    if (room.players.size < 2) {
-      socket.emit("notice", "برای شروع بازی حداقل دو بازیکن لازم است.");
+    if (!room || room.host !== socket.id) {
+      socket.emit("notice", "فقط میزبان اتاق می‌تواند بازی را شروع کند.");
+      return;
+    }
+
+    if (room.playing) {
+      socket.emit("notice", "بازی در حال اجراست.");
+      return;
+    }
+
+    if (!GAME_IDS.includes(gameId)) {
+      socket.emit("notice", "بازی انتخاب‌شده معتبر نیست.");
+      return;
+    }
+
+    if (room.players.size < 1) {
+      socket.emit("notice", "ابتدا وارد اتاق شو.");
       return;
     }
 
@@ -220,15 +255,17 @@ io.on("connection", socket => {
 
     for (const player of room.players.values()) {
       player.score = 0;
+      player.finished = false;
       player.ready = false;
     }
 
     io.to(room.code).emit("game:started", {
       game: gameId,
-      room: roomInfo(room)
+      room: publicRoom(room),
+      duration: 30
     });
 
-    emitRoom(room);
+    updateRoom(room);
   });
 
   socket.on("game:score", amount => {
@@ -236,9 +273,11 @@ io.on("connection", socket => {
     if (!room || !room.playing) return;
 
     const player = room.players.get(socket.id);
-    if (!player) return;
+    if (!player || player.finished) return;
 
-    const points = Math.max(0, Math.min(20, Number(amount) || 0));
+    const points = Math.floor(Number(amount));
+    if (!Number.isFinite(points) || points < 1 || points > 10) return;
+
     player.score = Math.min(9999, player.score + points);
 
     io.to(room.code).emit("score:update", {
@@ -256,18 +295,19 @@ io.on("connection", socket => {
     const room = rooms.get(socket.data.room);
     if (!room || !room.playing) return;
 
-    room.playing = false;
+    const player = room.players.get(socket.id);
+    if (!player || player.finished) return;
 
-    const ranking = [...room.players.values()]
-      .sort((a, b) => b.score - a.score)
-      .map(p => ({
-        id: p.id,
-        name: p.name,
-        score: p.score
-      }));
+    player.finished = true;
 
-    io.to(room.code).emit("game:finished", { ranking });
-    emitRoom(room);
+    io.to(room.code).emit("game:player-finished", {
+      id: socket.id,
+      name: player.name
+    });
+
+    const allFinished = [...room.players.values()].every(p => p.finished);
+    if (allFinished) finishRoom(room);
+    else updateRoom(room);
   });
 
   socket.on("chat:send", message => {
@@ -277,19 +317,21 @@ io.on("connection", socket => {
     const player = room.players.get(socket.id);
     if (!player) return;
 
-    const text = String(message || "").trim().slice(0, 250);
+    const text = clean(message, 250);
     if (!text) return;
 
     io.to(room.code).emit("chat:message", {
       name: player.name,
       text,
-      time: new Date().toISOString()
+      time: Date.now()
     });
   });
 
-  socket.on("disconnect", () => leaveRoom(socket));
+  socket.on("disconnect", () => {
+    leaveRoom(socket);
+  });
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`KAIRO GAME running on port ${PORT}`);
+  console.log("KAIRO GAME running on port " + PORT);
 });
